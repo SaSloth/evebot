@@ -1,0 +1,190 @@
+"""
+Chrome 窗口工作进程 - 简化版
+使用 pyautogui 截图（窗口需要可见）
+每秒截图一次并保存
+"""
+
+import sys
+import time
+import pygetwindow as gw
+import pyautogui
+from datetime import datetime
+import traceback
+import os
+
+# 设置编码
+os.environ['PYTHONIOENCODING'] = 'utf-8'
+
+
+class ChromeWorker:
+    def __init__(self, hwnd: int):
+        self.hwnd = hwnd
+        self.window = None
+        self.running = True
+        self.screenshot_count = 0
+        self.error_count = 0
+        
+        # 创建截图保存目录
+        self.screenshot_dir = f"screenshots_{hwnd}"
+        os.makedirs(self.screenshot_dir, exist_ok=True)
+        print(f"[INFO] 截图保存目录: {self.screenshot_dir}")
+        
+        # 查找窗口
+        self._find_window()
+    
+    def _find_window(self):
+        """根据句柄查找窗口"""
+        try:
+            # 通过 pygetwindow 查找窗口
+            windows = gw.getWindowsWithTitle("Chrome")
+            for win in windows:
+                if win._hWnd == self.hwnd:
+                    self.window = win
+                    print(f"[OK] 找到窗口: {win.title[:50]}...")
+                    print(f"[INFO] 窗口句柄: {self.hwnd}")
+                    print(f"[INFO] 窗口位置: ({win.left}, {win.top})")
+                    print(f"[INFO] 窗口大小: {win.width}x{win.height}")
+                    return
+            
+            print(f"[ERROR] 未找到句柄 {self.hwnd} 对应的窗口")
+            self.running = False
+            
+        except Exception as e:
+            print(f"查找窗口失败: {e}")
+            self.running = False
+    
+    def run(self):
+        """主循环"""
+        if not self.window:
+            print("窗口未初始化，退出")
+            return
+        
+        print(f"[START] 工作进程启动，开始每秒截图...")
+        print(f"[INFO] 使用 PyAutoGUI 截图（窗口必须可见）")
+        print(f"[INFO] 按 Ctrl+C 停止")
+        
+        start_time = time.time()
+        last_log_time = start_time
+        
+        while self.running:
+            try:
+                # 检查窗口是否还存在
+                if not self._check_window_exists():
+                    print("[WARN] 窗口已关闭，退出")
+                    break
+                
+                # 执行截图
+                self._take_screenshot()
+                
+                # 每10秒打印一次状态
+                current_time = time.time()
+                if current_time - last_log_time >= 10:
+                    elapsed = current_time - start_time
+                    print(f"[STATUS] 运行 {elapsed:.0f}秒, 已截图 {self.screenshot_count} 张, "
+                          f"失败 {self.error_count} 次")
+                    last_log_time = current_time
+                
+                time.sleep(1)
+                
+            except KeyboardInterrupt:
+                print("\n[STOP] 收到中断信号，退出")
+                break
+            except Exception as e:
+                print(f"[ERROR] 运行错误: {e}")
+                traceback.print_exc()
+                time.sleep(1)
+        
+        print(f"[DONE] 工作进程已退出，共截图 {self.screenshot_count} 张")
+    
+    def _check_window_exists(self) -> bool:
+        """检查窗口是否还存在"""
+        try:
+            windows = gw.getWindowsWithTitle("Chrome")
+            for win in windows:
+                if win._hWnd == self.hwnd:
+                    # 更新窗口信息（位置可能变化）
+                    self.window = win
+                    return True
+            return False
+        except:
+            return False
+    
+    def _take_screenshot(self):
+        """截图并保存"""
+        try:
+            # 确保窗口有效
+            if not self.window:
+                print("[ERROR] 窗口对象无效")
+                self.error_count += 1
+                return
+            
+            # 获取窗口位置和大小
+            left = self.window.left
+            top = self.window.top
+            width = self.window.width
+            height = self.window.height
+            
+            # 检查窗口尺寸是否有效
+            if width <= 0 or height <= 0:
+                print(f"[WARN] 窗口尺寸异常: {width}x{height}")
+                self.error_count += 1
+                return
+            
+            # 使用 pyautogui 截图
+            screenshot = pyautogui.screenshot(
+                region=(
+                    left,
+                    top,
+                    width,
+                    height
+                )
+            )
+            
+            if screenshot is None:
+                print("[ERROR] 截图失败，返回 None")
+                self.error_count += 1
+                return
+            
+            # 保存截图
+            self.screenshot_count += 1
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+            filename = f"screenshot_{timestamp}_{self.screenshot_count:05d}.png"
+            filepath = os.path.join(self.screenshot_dir, filename)
+            screenshot.save(filepath)
+            
+            # 每100张打印一次
+            if self.screenshot_count % 100 == 0:
+                print(f"[SCREENSHOT] 已保存第 {self.screenshot_count} 张截图")
+            
+        except Exception as e:
+            print(f"[ERROR] 截图失败: {e}")
+            self.error_count += 1
+
+
+def main():
+    """主函数"""
+    if len(sys.argv) < 2:
+        print("用法: python chrome_worker.py <窗口句柄>")
+        print("示例: python chrome_worker.py 123456")
+        sys.exit(1)
+    
+    try:
+        hwnd = int(sys.argv[1])
+    except ValueError:
+        print(f"错误: 窗口句柄必须是整数，收到: {sys.argv[1]}")
+        sys.exit(1)
+    
+    # 创建工作进程
+    worker = ChromeWorker(hwnd)
+    
+    try:
+        worker.run()
+    except KeyboardInterrupt:
+        print("工作进程被用户中断")
+    except Exception as e:
+        print(f"工作进程异常: {e}")
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    main()
