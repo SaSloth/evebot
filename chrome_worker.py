@@ -6,14 +6,24 @@ Chrome 窗口工作进程 - 简化版
 
 import sys
 import time
+import threading
 import pygetwindow as gw
 import pyautogui
 from datetime import datetime
 import traceback
 import os
+from typing import Optional, Tuple
+from PIL import Image
 
 # 设置编码
 os.environ['PYTHONIOENCODING'] = 'utf-8'
+
+# 截图后自动执行 OCR 的区域（left, top, right, bottom）
+OCR_REGION = (159, 48, 831, 80)
+
+# OCR 识别到该文字后，点击下方区域中心
+CLICK_TARGET_TEXT = "cn.bing.com"
+CLICK_REGION = (287, 7, 315, 33)  # (left, top, right, bottom)
 
 
 class ChromeWorker:
@@ -23,6 +33,10 @@ class ChromeWorker:
         self.running = True
         self.screenshot_count = 0
         self.error_count = 0
+
+        # 最近一次截图（PIL Image），线程安全访问
+        self._lock = threading.Lock()
+        self.latest_screenshot: Optional[Image.Image] = None
         
         # 创建截图保存目录
         self.screenshot_dir = f"screenshots_{hwnd}"
@@ -151,6 +165,13 @@ class ChromeWorker:
             filename = f"screenshot_{timestamp}_{self.screenshot_count:05d}.png"
             filepath = os.path.join(self.screenshot_dir, filename)
             screenshot.save(filepath)
+
+            # 保存最近一次截图到内存，便于随时做区域识别
+            with self._lock:
+                self.latest_screenshot = screenshot
+
+            # 对指定区域做 OCR 并打印结果
+            self._ocr_and_log(OCR_REGION)
             
             # 每100张打印一次
             if self.screenshot_count % 100 == 0:
@@ -159,6 +180,98 @@ class ChromeWorker:
         except Exception as e:
             print(f"[ERROR] 截图失败: {e}")
             self.error_count += 1
+
+    def get_latest_screenshot(self) -> Optional[Image.Image]:
+        """获取最近一次完整截图的副本"""
+        with self._lock:
+            if self.latest_screenshot is None:
+                return None
+            return self.latest_screenshot.copy()
+
+    def get_region(self, left: int, top: int, right: int, bottom: int) -> Optional[Image.Image]:
+        """获取最近一次截图中指定区域的图片（左、上、右、下）"""
+        img = self.get_latest_screenshot()
+        if img is None:
+            return None
+        try:
+            return img.crop((left, top, right, bottom))
+        except Exception as e:
+            print(f"[ERROR] 裁剪区域失败: {e}")
+            return None
+
+    def get_region_array(self, left: int, top: int, right: int, bottom: int):
+        """获取指定区域的 numpy 数组（RGB），便于 OpenCV 处理"""
+        region = self.get_region(left, top, right, bottom)
+        if region is None:
+            return None
+        try:
+            import numpy as np
+            return np.array(region)
+        except ImportError:
+            print("[ERROR] 使用 get_region_array 需要安装 numpy: pip install numpy")
+            return None
+
+    def _ocr_and_log(self, bbox: Tuple[int, int, int, int]):
+        """对指定区域进行 OCR 识别并打印结果"""
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+        except ImportError:
+            print("[OCR] 缺少依赖 rapidocr_onnxruntime，请安装：pip install rapidocr-onnxruntime")
+            return
+
+        try:
+            img = self.get_latest_screenshot()
+            if img is None:
+                print("[OCR] 没有可用截图，跳过识别")
+                return
+
+            w, h = img.size
+            x1, y1, x2, y2 = bbox
+            if x1 < 0 or y1 < 0 or x2 > w or y2 > h:
+                print(f"[OCR] 区域 {bbox} 超出截图范围 ({w}x{h})，请调整 OCR_REGION")
+                return
+
+            region = img.crop(bbox)
+            print(f"[OCR] 开始识别区域 {bbox}，区域图片尺寸 {region.size}")
+
+            if not hasattr(self, '_ocr_engine'):
+                print("[OCR] 正在初始化 OCR 引擎（首次较慢）...")
+                self._ocr_engine = RapidOCR()
+
+            import numpy as np
+            arr = np.array(region)
+            result, elapse = self._ocr_engine(arr)
+
+            if not result:
+                print(f"[OCR] 区域 {bbox} 未识别到文字")
+                return
+
+            texts = [line[1] for line in result if line[1].strip()]
+            text = " | ".join(texts)
+            print(f"[OCR] 区域 {bbox} 识别结果: {text} (耗时 {elapse})")
+
+            # 命中目标文字则点击指定区域中心
+            if CLICK_TARGET_TEXT and CLICK_TARGET_TEXT in text.lower().replace(" ", ""):
+                self._click_region_center(CLICK_REGION)
+        except Exception as e:
+            print(f"[OCR] 识别失败: {e}")
+            traceback.print_exc()
+
+    def _click_region_center(self, bbox: Tuple[int, int, int, int]):
+        """点击窗口内指定区域的中心位置（坐标相对于窗口）"""
+        if not self.window:
+            print("[CLICK] 窗口对象无效，无法点击")
+            return
+        try:
+            x1, y1, x2, y2 = bbox
+            cx = (x1 + x2) // 2
+            cy = (y1 + y2) // 2
+            screen_x = self.window.left + cx
+            screen_y = self.window.top + cy
+            print(f"[CLICK] 识别到 '{CLICK_TARGET_TEXT}'，点击区域 {bbox} 中心: ({screen_x}, {screen_y})")
+            pyautogui.click(screen_x, screen_y)
+        except Exception as e:
+            print(f"[CLICK] 点击失败: {e}")
 
 
 def main():
